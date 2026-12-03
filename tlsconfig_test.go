@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -30,9 +33,11 @@ import (
 	restfake "k8s.io/client-go/rest/fake"
 	k8stesting "k8s.io/client-go/testing"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"open-cluster-management.io/governance-policy-framework-addon/tool"
 )
@@ -112,19 +117,21 @@ func TestResolveTLSConfigNoFlagsNoClusterUsesDefaults(t *testing.T) {
 
 func TestResolveTLSConfigInvalidInputReturnsError(t *testing.T) {
 	tests := []struct {
-		name       string
-		minVersion string
-		groups     string
-		wantErrIs  error
+		name         string
+		minVersion   string
+		cipherSuites string
+		groups       string
+		wantErrIs    error
 	}{
 		{name: "invalid groups", groups: "not-a-group", wantErrIs: errInvalidTLSGroups},
 		{name: "invalid min version", minVersion: "not-a-version"},
+		{name: "invalid cipher suites", cipherSuites: "TLS_NOT_A_CIPHER"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tlsOptsFunc, watchAPIServer, spec, err := resolveEffectiveTLSConfig(
-				t.Context(), nil, tt.minVersion, "", tt.groups)
+				t.Context(), nil, tt.minVersion, tt.cipherSuites, tt.groups)
 
 			require.Error(t, err)
 
@@ -254,9 +261,61 @@ func TestReadAPIServerTLSProfileSpecClientError(t *testing.T) {
 	assert.False(t, watchable)
 }
 
+// newTLSConfigManager builds a real manager without starting it, so no goroutines run.
+func newTLSConfigManager(t *testing.T, cfg *rest.Config) ctrl.Manager {
+	t.Helper()
+
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:  scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+	})
+	require.NoError(t, err)
+
+	return mgr
+}
+
+func TestSetupAPIServerTLSWatcherSkipsWhenWatchCheckFails(t *testing.T) {
+	mgr := newTLSConfigManager(t, &rest.Config{Host: "https://127.0.0.1:1"})
+
+	require.NoError(t, setupAPIServerTLSWatcher(t.Context(), mgr, configv1.TLSProfileSpec{}))
+}
+
+func TestSetupAPIServerTLSWatcherRegistersWhenAllowed(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"apiVersion":"authorization.k8s.io/v1",` +
+			`"kind":"SelfSubjectAccessReview","status":{"allowed":true}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	mgr := newTLSConfigManager(t, &rest.Config{
+		Host:            server.URL,
+		TLSClientConfig: rest.TLSClientConfig{Insecure: true},
+	})
+
+	require.NoError(t, setupAPIServerTLSWatcher(t.Context(), mgr, configv1.TLSProfileSpec{}))
+}
+
 func TestOnTLSProfileChangeIgnoresSameGroups(t *testing.T) {
 	spec := configv1.TLSProfileSpec{Groups: []configv1.TLSGroup{"X25519"}}
 	onTLSProfileChange(t.Context(), spec, spec)
+}
+
+func TestOnTLSProfileChangeExitsWhenGroupsChange(t *testing.T) {
+	if os.Getenv("TLS_PROFILE_CHANGE_HELPER") == "1" {
+		onTLSProfileChange(t.Context(),
+			configv1.TLSProfileSpec{Groups: []configv1.TLSGroup{"X25519"}},
+			configv1.TLSProfileSpec{Groups: []configv1.TLSGroup{"secp256r1"}})
+
+		t.Fatal("onTLSProfileChange returned without exiting")
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=TestOnTLSProfileChangeExitsWhenGroupsChange")
+
+	cmd.Env = append(os.Environ(), "TLS_PROFILE_CHANGE_HELPER=1")
+
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
 }
 
 func newTLSConfigMap(data map[string]string) *corev1.ConfigMap {
