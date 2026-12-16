@@ -7,8 +7,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	policiesv1 "open-cluster-management.io/governance-policy-propagator/api/v1"
 	"open-cluster-management.io/governance-policy-propagator/controllers/common"
 	"open-cluster-management.io/governance-policy-propagator/test/utils"
+
+	fwutils "open-cluster-management.io/governance-policy-framework-addon/controllers/utils"
 )
 
 var _ = Describe("Test template sync overrides namespace", func() {
@@ -29,13 +34,88 @@ var _ = Describe("Test template sync overrides namespace", func() {
 		opt := metav1.ListOptions{}
 		utils.ListWithTimeout(clientManagedDynamic, gvrPolicy, opt, 0, true, defaultTimeoutSeconds)
 	})
-	It("should override the namespace in the template", func() {
-		By("Checking that the ConfigurationPolicy was created in the cluster namespace")
+	It(
+		"should override the namespace in the template and clear a template-error without a spec update",
+		func(ctx SpecContext) {
+			By("Checking that the ConfigurationPolicy was created in the cluster namespace")
 
-		foundPlc := utils.GetWithTimeout(clientManagedDynamic, gvrConfigurationPolicy, namespaceSetConfigPolicyName,
-			clusterNamespace, true, defaultTimeoutSeconds)
-		Expect(foundPlc).NotTo(BeNil())
-	})
+			foundPlc := utils.GetWithTimeout(clientManagedDynamic, gvrConfigurationPolicy, namespaceSetConfigPolicyName,
+				clusterNamespace, true, defaultTimeoutSeconds)
+			Expect(foundPlc).NotTo(BeNil())
+
+			cfgInt := clientManagedDynamic.Resource(gvrConfigurationPolicy).Namespace(clusterNamespace)
+
+			By("Setting the ConfigurationPolicy status")
+
+			compliancePatch := []byte(`[{"op":"add","path":"/status","value":{"compliant":"Pending"}}]`)
+			_, err := cfgInt.Patch(ctx, namespaceSetConfigPolicyName, types.JSONPatchType,
+				compliancePatch, metav1.PatchOptions{}, "status")
+			Expect(err).ToNot(HaveOccurred())
+
+			polInt := clientManagedDynamic.Resource(gvrPolicy).Namespace(clusterNamespace)
+			managedPolicy, err := polInt.Get(ctx, namespaceSetPolicyName, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+
+			policyCompliance := func(g Gomega) string {
+				managedPolicy, err := polInt.Get(ctx, namespaceSetPolicyName, metav1.GetOptions{}, "status")
+				g.Expect(err).ToNot(HaveOccurred())
+
+				compliance, _, _ := unstructured.NestedString(managedPolicy.Object, "status", "compliant")
+
+				return compliance
+			}
+
+			sendComplianceEvent := func(message string, compliance policiesv1.ComplianceState) {
+				err = managedEventSender.SendEvent(
+					ctx,
+					foundPlc,
+					metav1.OwnerReference{
+						APIVersion: managedPolicy.GetAPIVersion(),
+						Kind:       managedPolicy.GetKind(),
+						Name:       managedPolicy.GetName(),
+						UID:        managedPolicy.GetUID(),
+					},
+					fwutils.EventReason(clusterNamespace, namespaceSetConfigPolicyName),
+					message,
+					compliance,
+				)
+				Expect(err).ToNot(HaveOccurred())
+			}
+
+			By("Setting a transient template-error as the latest Policy status")
+			sendComplianceEvent(
+				"template-error; Failed to update policy template "+namespaceSetConfigPolicyName+": Timeout",
+				policiesv1.NonCompliant,
+			)
+
+			Eventually(policyCompliance, defaultTimeoutSeconds, 1).Should(
+				Equal(string(policiesv1.NonCompliant)))
+
+			By("Triggering a reconcile without changing the ConfigurationPolicy spec")
+
+			hubPolicyInt := clientHubDynamic.Resource(gvrPolicy).Namespace(clusterNamespaceOnHub)
+			disabledPatch := []byte(`[{"op":"replace","path":"/spec/disabled","value":true}]`)
+			_, err = hubPolicyInt.Patch(ctx, namespaceSetPolicyName, types.JSONPatchType,
+				disabledPatch, metav1.PatchOptions{})
+			Expect(err).ToNot(HaveOccurred())
+
+			By("Checking that the ConfigurationPolicy compliance status is reset")
+			Eventually(func(g Gomega) {
+				cfgPolicy, err := cfgInt.Get(ctx, namespaceSetConfigPolicyName, metav1.GetOptions{}, "status")
+				g.Expect(err).ToNot(HaveOccurred())
+
+				_, found, err := unstructured.NestedString(cfgPolicy.Object, "status", "compliant")
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(found).To(BeFalse())
+			}, defaultTimeoutSeconds*2, 1).Should(Succeed())
+
+			By("Sending the ConfigurationPolicy recovery status")
+			sendComplianceEvent("No violation detected", policiesv1.Compliant)
+
+			By("Checking that the Policy no longer reports the template-error")
+			Eventually(policyCompliance, defaultTimeoutSeconds, 1).Should(
+				Equal(string(policiesv1.Compliant)))
+		})
 })
 
 var _ = Describe("Test template sync", func() {

@@ -20,6 +20,9 @@ spec:
           namespace: bad
         spec:
           remediationAction: inform
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: default
           object-templates:
             - complianceType: musthave
               objectDefinition:

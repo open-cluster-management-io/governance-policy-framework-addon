@@ -990,6 +990,18 @@ func equivalentTemplates(
 			}
 		}
 
+		namespaceSelector, found, _ := unstructured.NestedMap(tObject.Object, "spec", "namespaceSelector")
+		if found {
+			if _, ok := namespaceSelector["terminatingInclusion"]; !ok {
+				namespaceSelector["terminatingInclusion"] = "Default"
+
+				err := unstructured.SetNestedMap(tObject.Object, namespaceSelector, "spec", "namespaceSelector")
+				if err != nil {
+					log.Error(err, "Failed to set the default value of terminatingInclusion")
+				}
+			}
+		}
+
 		var updatedObjectTemplates bool
 
 		objectTemplates, _, _ := unstructured.NestedSlice(tObject.Object, "spec", "object-templates")

@@ -213,7 +213,7 @@ func TestGetDupName(t *testing.T) {
 	}
 }
 
-func TestEquivalentTemplatesRecreateOption(t *testing.T) {
+func TestEquivalentTemplatesConfigurationPolicyDefaults(t *testing.T) {
 	existing := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "policy.open-cluster-management.io/v1",
@@ -224,6 +224,12 @@ func TestEquivalentTemplatesRecreateOption(t *testing.T) {
 			},
 			"spec": map[string]any{
 				"pruneObjectBehavior": "None",
+				"namespaceSelector": map[string]any{
+					"matchLabels": map[string]any{
+						"environment": "production",
+					},
+					"terminatingInclusion": "Default",
+				},
 				"object-templates": []any{
 					map[string]any{
 						"complianceType": "musthave",
@@ -251,6 +257,11 @@ func TestEquivalentTemplatesRecreateOption(t *testing.T) {
 				"namespace": "local-cluster",
 			},
 			"spec": map[string]any{
+				"namespaceSelector": map[string]any{
+					"matchLabels": map[string]any{
+						"environment": "production",
+					},
+				},
 				"object-templates": []any{
 					map[string]any{
 						"complianceType": "musthave",
@@ -270,6 +281,13 @@ func TestEquivalentTemplatesRecreateOption(t *testing.T) {
 
 	if !equivalentTemplates(t.Context(), existing, template) {
 		t.Fatal("Expected the templates to be equivalent")
+	}
+
+	terminatingInclusion, _, _ := unstructured.NestedString(
+		template.Object, "spec", "namespaceSelector", "terminatingInclusion",
+	)
+	if terminatingInclusion != "Default" {
+		t.Fatalf("Expected terminatingInclusion to default to Default, got %q", terminatingInclusion)
 	}
 }
 
